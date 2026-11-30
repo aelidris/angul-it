@@ -4,18 +4,20 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
 
 @Component({
   selector: 'app-home',
-  standalone: true,
   template: `
-    <div class="home-container">
-      <h1>Welcome to Angul-It CAPTCHA</h1>
-      <p>Demonstrate you are human by solving a series of dynamic visual and logical verification stages.</p>
-      <button class="btn-primary" (click)="startChallenge()">Begin Verification</button>
-    </div>
+    <main class="home-container">
+      <h1>Angul-It</h1>
+      <p>Complete three CAPTCHA stages by selecting images, solving an equation, and typing a verification code.</p>
+      <button type="button" class="btn-primary" (click)="startChallenge()">
+        {{ stateService.canResume() && !stateService.isCompleted() ? 'Resume Verification' : 'Begin Verification' }}
+      </button>
+    </main>
   `,
   styles: [`
     .home-container {
       max-width: 600px;
-      margin: 4rem auto;
+      margin: clamp(1rem, 8vw, 4rem) auto;
+      width: calc(100% - 2rem);
       text-align: center;
       padding: 2rem;
       border-radius: 12px;
@@ -39,12 +41,12 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
   `]
 })
 export class HomeComponent {
-  constructor(private stateService: CaptchaStateService, private router: Router) {}
+  constructor(protected readonly stateService: CaptchaStateService, private readonly router: Router) {}
 
   startChallenge(): void {
     if (this.stateService.isCompleted()) {
       this.stateService.restart();
     }
-    this.router.navigate(['/captcha']);
+    void this.router.navigate(['/captcha']);
   }
 }

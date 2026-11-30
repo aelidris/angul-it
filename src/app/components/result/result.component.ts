@@ -1,35 +1,39 @@
 import { Component } from '@angular/core';
-import { CommonModule } from '@angular/common';
 import { Router } from '@angular/router';
+import { Challenge } from '../../models/captcha.model';
 import { CaptchaStateService } from '../../services/captcha-state.service';
 
 @Component({
   selector: 'app-result',
-  standalone: true,
-  imports: [CommonModule],
   template: `
-    <div class="result-card">
-      <div class="success-icon">✓</div>
+    <main class="result-card">
+      <div class="success-icon" aria-hidden="true">✓</div>
       <h1>Verification Complete</h1>
-      <p class="subtitle">You have successfully passed all CAPTCHA challenges.</p>
+      <p>{{ stateService.verifiedCount() }} of {{ stateService.totalChallenges() }} stages verified.</p>
+      @if (stateService.mistakes(); as mistakes) {
+        <p>{{ mistakes }} incorrect {{ mistakes === 1 ? 'submission' : 'submissions' }}.</p>
+      } @else if (stateService.mistakes() === 0) {
+        <p>All stages passed without an incorrect submission.</p>
+      }
 
       <div class="summary-list">
-        <h3>Summary of Passed Stages:</h3>
-        <ul>
-          <li *ngFor="let c of challenges; let i = index">
-            <strong>Stage {{ i + 1 }} ({{ c.type }}):</strong> Verified
-          </li>
-        </ul>
+        <h2>Stage results</h2>
+        <ol>
+          @for (challenge of stateService.allChallenges(); track challenge.id) {
+            <li><strong>{{ stageNames[challenge.type] }}</strong> · Verified</li>
+          }
+        </ol>
       </div>
 
-      <button class="btn-restart" (click)="onRestart()">Restart Challenge</button>
-    </div>
+      <button type="button" class="btn-restart" (click)="onRestart()">Restart Challenge</button>
+    </main>
   `,
   styles: [`
     .result-card {
       max-width: 500px;
-      margin: 4rem auto;
-      padding: 2.5rem;
+      margin: clamp(1rem, 8vw, 4rem) auto;
+      width: calc(100% - 2rem);
+      padding: clamp(1rem, 6vw, 2.5rem);
       background: white;
       border-radius: 12px;
       box-shadow: 0 4px 20px rgba(0,0,0,0.08);
@@ -41,10 +45,10 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
       justify-content: center; margin: 0 auto 1rem auto;
     }
     h1 { color: #0f172a; margin-bottom: 0.5rem; }
-    .subtitle { color: #64748b; margin-bottom: 2rem; }
-    .summary-list { text-align: left; background: #f8fafc; padding: 1rem 1.5rem; border-radius: 8px; margin-bottom: 2rem; }
-    .summary-list h3 { margin-top: 0; font-size: 1rem; color: #334155; }
-    .summary-list ul { padding-left: 1.2rem; margin-bottom: 0; color: #475569; }
+    p { color: #475569; }
+    .summary-list { text-align: left; background: #f8fafc; padding: 1rem 1.5rem; border-radius: 8px; margin: 2rem 0; }
+    .summary-list h2 { margin-top: 0; font-size: 1rem; color: #334155; }
+    .summary-list ol { padding-left: 1.2rem; margin-bottom: 0; color: #475569; }
     .btn-restart {
       background: #2563eb; color: white; border: none; padding: 0.8rem 2rem;
       border-radius: 6px; font-weight: 600; cursor: pointer; width: 100%;
@@ -53,14 +57,16 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
   `]
 })
 export class ResultComponent {
-  get challenges() {
-    return this.stateService.allChallenges();
-  }
+  protected readonly stageNames: Record<Challenge['type'], string> = {
+    'image-select': 'Image selection',
+    math: 'Arithmetic',
+    'text-input': 'Verification code',
+  };
 
-  constructor(private stateService: CaptchaStateService, private router: Router) {}
+  constructor(protected readonly stateService: CaptchaStateService, private readonly router: Router) {}
 
   onRestart(): void {
     this.stateService.restart();
-    this.router.navigate(['/home']);
+    void this.router.navigate(['/captcha'], { replaceUrl: true });
   }
 }

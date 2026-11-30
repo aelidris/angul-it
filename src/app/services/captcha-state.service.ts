@@ -1,142 +1,173 @@
-import { Injectable, signal, computed } from '@angular/core';
-import { Challenge, SessionState } from '../models/captcha.model';
+import { computed, Injectable, signal } from '@angular/core';
+import { Answer, answerError, Challenge, StageAnswers } from '../models/captcha.model';
+import {
+  buildChallenges, ChallengeSet, isChallengeSet, isStageOrder, legacyChallengeSet, newChallengeSet,
+} from '../models/challenge-catalog';
 
-const STORAGE_KEY = 'angul_it_session_v1';
+const storageKey = 'angul_it_session_v2';
+const legacyStorageKey = 'angul_it_session_v1';
 
-@Injectable({
-  providedIn: 'root'
-})
+interface Session {
+  set: ChallengeSet;
+  currentIndex: number;
+  answers: StageAnswers;
+  drafts: StageAnswers;
+  mistakes: number | null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function readStorage(key: string): Record<string, unknown> {
+  try {
+    return asRecord(JSON.parse(localStorage.getItem(key) ?? 'null'));
+  } catch {
+    return {};
+  }
+}
+
+function isDraft(challenge: Challenge, value: unknown): value is Answer {
+  switch (challenge.type) {
+    case 'image-select':
+      return Array.isArray(value) && new Set(value).size === value.length
+        && value.every(id => challenge.images.some(image => image.id === id));
+    case 'math':
+      return value === null || (typeof value === 'number' && Number.isFinite(value));
+    case 'text-input':
+      return typeof value === 'string';
+  }
+}
+
+function restoreSession(set: ChallengeSet, saved: Record<string, unknown>, legacy = false): Session {
+  const challenges = buildChallenges(set);
+  const savedAnswers = asRecord(saved[legacy ? 'userAnswers' : 'answers']);
+  const savedDrafts = asRecord(saved['drafts']);
+  const answers: StageAnswers = {};
+  const drafts: StageAnswers = {};
+  let verifiedCount = 0;
+  for (const challenge of challenges) {
+    let answer = savedAnswers[challenge.id];
+    if (legacy && challenge.type === 'math' && typeof answer === 'string' && /^\d+$/.test(answer.trim())) {
+      answer = Number(answer);
+    }
+    if (!isDraft(challenge, answer) || answerError(challenge, answer)) break;
+    answers[challenge.id] = answer;
+    verifiedCount++;
+  }
+
+  const furthest = Math.min(verifiedCount, challenges.length - 1);
+  const requested = saved['currentIndex'];
+  const currentIndex = verifiedCount === challenges.length || typeof requested !== 'number' || !Number.isInteger(requested)
+    ? furthest
+    : Math.min(Math.max(requested, 0), furthest);
+
+  for (const challenge of challenges.slice(0, furthest + 1)) {
+    const draft = savedDrafts[challenge.id];
+    if (isDraft(challenge, draft)) drafts[challenge.id] = draft;
+  }
+
+  const mistakes = saved['mistakes'];
+  return {
+    set, currentIndex, answers, drafts,
+    mistakes: legacy || mistakes === null
+      ? null
+      : typeof mistakes === 'number' && Number.isSafeInteger(mistakes) && mistakes >= 0 ? mistakes : 0,
+  };
+}
+
+function freshSession(): Session {
+  return { set: newChallengeSet(), currentIndex: 0, answers: {}, drafts: {}, mistakes: 0 };
+}
+
+@Injectable({ providedIn: 'root' })
 export class CaptchaStateService {
-  private state = signal<SessionState>(this.loadInitialState());
+  private readonly state = signal(this.loadSession());
+  private readonly set = computed(() => this.state().set);
 
-  public readonly currentChallenge = computed(() => {
-    const s = this.state();
-    return s.challenges[s.currentIndex] || null;
-  });
-
-  public readonly currentIndex = computed(() => this.state().currentIndex);
-  public readonly totalChallenges = computed(() => this.state().challenges.length);
-  public readonly isCompleted = computed(() => this.state().completed);
-  public readonly canAccessResults = computed(() => this.state().completed);
-  public readonly allChallenges = computed(() => this.state().challenges);
-  public readonly userAnswers = computed(() => this.state().userAnswers);
+  readonly allChallenges = computed(() => buildChallenges(this.set()));
+  readonly currentIndex = computed(() => this.state().currentIndex);
+  readonly currentChallenge = computed(() => this.allChallenges()[this.currentIndex()]);
+  readonly totalChallenges = computed(() => this.allChallenges().length);
+  readonly verifiedCount = computed(() => Object.keys(this.state().answers).length);
+  readonly isCompleted = computed(() => this.verifiedCount() === this.totalChallenges());
+  readonly mistakes = computed(() => this.state().mistakes);
+  readonly canResume = computed(() => this.verifiedCount() > 0 || Object.keys(this.state().drafts).length > 0);
 
   constructor() {
-    if (this.state().challenges.length === 0) {
-      this.initNewSession();
+    this.save(this.state());
+  }
+
+  currentAnswer(): Answer | undefined {
+    const id = this.currentChallenge().id;
+    const { drafts, answers } = this.state();
+    return Object.hasOwn(drafts, id) ? drafts[id] : answers[id];
+  }
+
+  saveDraft(answer: Answer): void {
+    if (this.isCompleted()) return;
+    const state = this.state();
+    this.save({ ...state, drafts: { ...state.drafts, [this.currentChallenge().id]: answer } });
+  }
+
+  recordMistake(): void {
+    const state = this.state();
+    if (!this.isCompleted() && state.mistakes !== null) {
+      this.save({ ...state, mistakes: state.mistakes + 1 });
     }
   }
 
-  public initNewSession(): void {
-    const challenges = this.generateRandomChallenges();
-    const newState: SessionState = {
-      challenges,
-      currentIndex: 0,
-      completed: false,
-      userAnswers: {},
-      sessionStartTime: Date.now()
-    };
-    this.saveState(newState);
-  }
+  submitCurrentAnswer(answer: Answer): boolean {
+    if (this.isCompleted()) return false;
+    const state = this.state();
+    const challenge = this.currentChallenge();
+    if (answerError(challenge, answer)) {
+      this.recordMistake();
+      return false;
+    }
 
-  public submitCurrentAnswer(answer: any): boolean {
-    const currentState = this.state();
-    const current = currentState.challenges[currentState.currentIndex];
-
-    if (!current) return false;
-
-    const isValid = this.validateAnswer(current, answer);
-    if (!isValid) return false;
-
-    const updatedAnswers = { ...currentState.userAnswers, [current.id]: answer };
-    const isLast = currentState.currentIndex === currentState.challenges.length - 1;
-
-    const newState: SessionState = {
-      ...currentState,
-      userAnswers: updatedAnswers,
-      currentIndex: isLast ? currentState.currentIndex : currentState.currentIndex + 1,
-      completed: isLast ? true : currentState.completed
-    };
-
-    this.saveState(newState);
+    const drafts = { ...state.drafts };
+    delete drafts[challenge.id];
+    this.save({
+      ...state,
+      answers: { ...state.answers, [challenge.id]: answer },
+      currentIndex: Math.min(state.currentIndex + 1, this.totalChallenges() - 1),
+      drafts,
+    });
     return true;
   }
 
-  public previousStage(): void {
-    const currentState = this.state();
-    if (currentState.currentIndex > 0) {
-      this.saveState({
-        ...currentState,
-        currentIndex: currentState.currentIndex - 1
-      });
+  previousStage(): void {
+    const state = this.state();
+    if (!this.isCompleted() && state.currentIndex > 0) {
+      this.save({ ...state, currentIndex: state.currentIndex - 1 });
     }
   }
 
-  public restart(): void {
-    localStorage.removeItem(STORAGE_KEY);
-    this.initNewSession();
+  restart(): void {
+    this.save(freshSession());
   }
 
-  private validateAnswer(challenge: Challenge, answer: any): boolean {
-    switch (challenge.type) {
-      case 'image-select': {
-        const selectedIds: string[] = Array.isArray(answer) ? answer : [];
-        const targetIds = challenge.images.filter(img => img.isTarget).map(img => img.id);
-        if (selectedIds.length !== targetIds.length) return false;
-        return targetIds.every(id => selectedIds.includes(id));
-      }
-      case 'math': {
-        return Number(answer) === challenge.correctAnswer;
-      }
-      case 'text-input': {
-        return String(answer).trim().toLowerCase() === challenge.codeToType.toLowerCase();
-      }
-      default:
-        return false;
+  private loadSession(): Session {
+    const saved = readStorage(storageKey);
+    const set = saved['set'];
+    if (isChallengeSet(set)) return restoreSession(set, saved);
+
+    const legacy = readStorage(legacyStorageKey);
+    const order: unknown = Array.isArray(legacy['challenges'])
+      ? legacy['challenges'].map(challenge => asRecord(challenge)['id'])
+      : undefined;
+    return isStageOrder(order) ? restoreSession(legacyChallengeSet(order), legacy, true) : freshSession();
+  }
+
+  private save(state: Session): void {
+    this.state.set(state);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(state));
+    } catch {
+      // The active session still works in memory if browser storage is unavailable.
     }
-  }
-
-  private loadInitialState(): SessionState {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      try {
-        return JSON.parse(raw);
-      } catch {
-        // Fallback on parse failure
-      }
-    }
-    return {
-      challenges: [],
-      currentIndex: 0,
-      completed: false,
-      userAnswers: {},
-      sessionStartTime: Date.now()
-    };
-  }
-
-  private saveState(newState: SessionState): void {
-    this.state.set(newState);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(newState));
-  }
-
-  private generateRandomChallenges(): Challenge[] {
-    return [
-      {
-        id: 'c1',
-        type: 'image-select' as const,
-        instruction: 'Select all images containing cats',
-        targetCategory: 'cats',
-        images: [
-          { id: 'img1', url: 'https://images.unsplash.com/photo-1514888286974-6c03e2ca1dba?w=150', isTarget: true },
-          { id: 'img2', url: 'https://images.unsplash.com/photo-1543466835-00a7907e9de1?w=150', isTarget: false },
-          { id: 'img3', url: 'https://images.unsplash.com/photo-1533738363-b7f9aef128ce?w=150', isTarget: true },
-          { id: 'img4', url: 'https://images.unsplash.com/photo-1573865526739-10659fec78a5?w=150', isTarget: true },
-          { id: 'img5', url: 'https://images.unsplash.com/photo-1561948955-570b270e7c36?w=150', isTarget: true },
-          { id: 'img6', url: 'https://images.unsplash.com/photo-1518791841217-8f162f1e1131?w=150', isTarget: true }
-        ]
-      },
-      { id: 'c2', type: 'math' as const, instruction: 'Solve the equation', question: '14 + 28 = ?', correctAnswer: 42 },
-      { id: 'c3', type: 'text-input' as const, instruction: 'Type the code below', codeToType: 'X7k9P' }
-    ].sort(() => Math.random() - 0.5) as Challenge[];
   }
 }

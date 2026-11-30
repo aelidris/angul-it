@@ -1,107 +1,82 @@
-import { Component, effect, inject, signal } from '@angular/core';
-import { CommonModule } from '@angular/common';
-import { FormsModule } from '@angular/forms';
+import { afterNextRender, Component, ElementRef, inject, Injector, signal, viewChild } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { FormControl, FormGroup, ReactiveFormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
+import { Answer, answerError } from '../../models/captcha.model';
 import { CaptchaStateService } from '../../services/captcha-state.service';
-import { Challenge } from '../../models/captcha.model';
 
 @Component({
   selector: 'app-captcha',
-  standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [ReactiveFormsModule],
   template: `
-    @if (captchaService.currentChallenge(); as challenge) {
-      <div class="captcha-wrapper">
-        <div class="captcha-card">
-          <div class="stage-header">
-            <span class="stage-label">
-              Stage {{ captchaService.currentIndex() + 1 }} of {{ captchaService.totalChallenges() }}
-            </span>
-            <div class="progress-bar">
-              <div
-                class="progress-fill"
-                [style.width.%]="((captchaService.currentIndex() + 1) / captchaService.totalChallenges()) * 100"
-              ></div>
-            </div>
-          </div>
-
-          <h2 class="instruction">{{ challenge.instruction }}</h2>
-
-          @switch (challenge.type) {
-            @case ('image-select') {
-              <div class="image-grid">
-                @for (img of challenge.images; track img.id) {
-                  <button
-                    type="button"
-                    class="image-tile"
-                    [class.selected]="isImageSelected(img.id)"
-                    (click)="toggleImage(img.id)"
-                    [attr.aria-pressed]="isImageSelected(img.id)"
-                  >
-                    <img [src]="img.url" [alt]="challenge.targetCategory" loading="lazy" />
-                    <span class="selection-dot" aria-hidden="true"></span>
-                  </button>
+    <main class="captcha-wrapper">
+      <div class="captcha-card">
+        <div class="stage-header">
+          <span class="stage-label" aria-live="polite">
+            Stage {{ captchaService.currentIndex() + 1 }} of {{ captchaService.totalChallenges() }}
+          </span>
+          <progress
+            aria-label="Stages verified"
+            [value]="captchaService.verifiedCount()"
+            [max]="captchaService.totalChallenges()"
+          ></progress>
+        </div>
+        <form [formGroup]="form" (ngSubmit)="onSubmit()">
+          @for (challenge of [captchaService.currentChallenge()]; track challenge.id) {
+            <div class="stage-content">
+              <h1 #stageHeading id="stage-heading" class="instruction" tabindex="-1">{{ challenge.instruction }}</h1>
+              @switch (challenge.type) {
+                @case ('image-select') {
+                  <div class="image-grid" role="group" aria-labelledby="stage-heading"
+                    [attr.aria-describedby]="errorMessage() ? 'answer-error' : null">
+                    @for (img of challenge.images; track img.id) {
+                      <button type="button" class="image-tile"
+                        [class.selected]="isImageSelected(img.id)"
+                        [attr.aria-pressed]="isImageSelected(img.id)"
+                        (click)="toggleImage(img.id)">
+                        <img [src]="'challenges/' + img.id + '.jpg'" [alt]="img.description" />
+                        <span class="selection-dot" aria-hidden="true"></span>
+                      </button>
+                    }
+                  </div>
                 }
-              </div>
-            }
-
-            @case ('math') {
-              <div class="input-group">
-                <label class="math-question" for="mathInput">{{ challenge.question }}</label>
-                <input
-                  id="mathInput"
-                  type="number"
-                  class="text-field"
-                  [ngModel]="mathAnswer()"
-                  (ngModelChange)="mathAnswer.set($event)"
-                  placeholder="Enter your answer"
-                />
-              </div>
-            }
-
-            @case ('text-input') {
-              <div class="input-group">
-                <div class="code-box">{{ challenge.codeToType }}</div>
-                <input
-                  id="textInput"
-                  type="text"
-                  class="text-field"
-                  [ngModel]="textAnswer()"
-                  (ngModelChange)="textAnswer.set($event)"
-                  placeholder="Type the characters shown above"
-                  autocomplete="off"
-                />
-              </div>
-            }
+                @case ('math') {
+                  <div class="input-group">
+                    <label class="math-question" for="math-answer">{{ challenge.question }}</label>
+                    <input id="math-answer" type="number" inputmode="numeric" class="text-field"
+                      formControlName="math" aria-required="true"
+                      [attr.aria-invalid]="errorMessage() ? 'true' : null"
+                      [attr.aria-describedby]="errorMessage() ? 'answer-error' : null" />
+                  </div>
+                }
+                @case ('text-input') {
+                  <div class="input-group">
+                    <div id="verification-code" class="code-box">{{ challenge.codeToType }}</div>
+                    <label for="text-answer">Verification code</label>
+                    <input id="text-answer" type="text" class="text-field" formControlName="text"
+                      aria-required="true" autocomplete="off" spellcheck="false" autocapitalize="none"
+                      [attr.aria-invalid]="errorMessage() ? 'true' : null"
+                      [attr.aria-describedby]="errorMessage() ? 'verification-code answer-error' : 'verification-code'" />
+                  </div>
+                }
+              }
+            </div>
           }
 
-          @if (errorMessage()) {
-            <div class="error-banner" role="alert">
-              {{ errorMessage() }}
-            </div>
+          @if (errorMessage(); as error) {
+            <div id="answer-error" class="error-banner" role="alert">{{ error }}</div>
           }
 
           <div class="actions">
-            <button
-              type="button"
-              class="btn btn-secondary"
-              [disabled]="captchaService.currentIndex() === 0"
-              (click)="onPrevious()"
-            >
-              Previous
-            </button>
-
-            <button
-              type="button"
-              class="btn btn-primary"
-              (click)="onNext()"
-            >
+            <button type="button" class="btn btn-secondary"
+              [disabled]="captchaService.currentIndex() === 0" (click)="onPrevious()">Previous</button>
+            <button type="submit" class="btn btn-primary">
               {{ captchaService.currentIndex() === captchaService.totalChallenges() - 1 ? 'Finish' : 'Next' }}
             </button>
           </div>
-        </div>
+        </form>
       </div>
-    }
+    </main>
   `,
   styles: [`
     .captcha-wrapper {
@@ -119,7 +94,7 @@ import { Challenge } from '../../models/captcha.model';
       max-width: 540px;
       background: #ffffff;
       border-radius: 12px;
-      padding: 2rem;
+      padding: clamp(1rem, 5vw, 2rem);
       box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
     }
 
@@ -134,18 +109,32 @@ import { Challenge } from '../../models/captcha.model';
       margin-bottom: 0.5rem;
     }
 
-    .progress-bar {
+    progress {
+      display: block;
       width: 100%;
-      height: 6px;
-      background: #e2e8f0;
+      height: 0.5rem;
+      appearance: none;
+      border: none;
       border-radius: 999px;
-      overflow: hidden;
+      background: #e2e8f0;
+      accent-color: #2563eb;
     }
 
-    .progress-fill {
-      height: 100%;
-      background: #2563eb;
-      transition: width 0.25s ease;
+    progress::-webkit-progress-bar { background: #e2e8f0; border-radius: 999px; }
+    progress::-webkit-progress-value { background: #2563eb; border-radius: 999px; }
+    progress::-moz-progress-bar { background: #2563eb; border-radius: 999px; }
+
+    .stage-content {
+      animation: stage-enter 180ms ease-out;
+    }
+
+    @keyframes stage-enter {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .stage-content { animation: none; }
     }
 
     .instruction {
@@ -170,6 +159,7 @@ import { Challenge } from '../../models/captcha.model';
       cursor: pointer;
       background: #f1f5f9;
       aspect-ratio: 4 / 3;
+      min-width: 0;
     }
 
     .image-tile.selected {
@@ -196,6 +186,18 @@ import { Challenge } from '../../models/captcha.model';
 
     .image-tile.selected .selection-dot {
       background: #2563eb;
+      border-color: #fff;
+    }
+
+    .image-tile.selected .selection-dot::after {
+      content: '';
+      display: block;
+      width: 4px;
+      height: 8px;
+      margin: 1px auto;
+      border: solid #fff;
+      border-width: 0 2px 2px 0;
+      transform: rotate(45deg);
     }
 
     .input-group {
@@ -233,7 +235,6 @@ import { Challenge } from '../../models/captcha.model';
     }
 
     .text-field:focus {
-      outline: none;
       border-color: #2563eb;
     }
 
@@ -278,93 +279,86 @@ import { Challenge } from '../../models/captcha.model';
       background: #e2e8f0;
       color: #1e293b;
     }
-  `]
+  `],
 })
 export class CaptchaComponent {
   protected readonly captchaService = inject(CaptchaStateService);
   private readonly router = inject(Router);
+  private readonly injector = inject(Injector);
+  private readonly stageHeading = viewChild<ElementRef<HTMLHeadingElement>>('stageHeading');
 
-  protected readonly selectedImageIds = signal<string[]>([]);
-  protected readonly mathAnswer = signal<string>('');
-  protected readonly textAnswer = signal<string>('');
-  protected readonly errorMessage = signal<string>('');
+  protected readonly errorMessage = signal('');
+  private readonly controls = {
+    'image-select': new FormControl<string[]>([], { nonNullable: true }),
+    math: new FormControl<number | null>(null),
+    text: new FormControl('', { nonNullable: true }),
+  };
+  protected readonly form = new FormGroup(this.controls, () => {
+    const error = answerError(this.captchaService.currentChallenge(), this.currentAnswer());
+    return error ? { answer: error } : null;
+  });
 
   constructor() {
-    effect(() => {
-      const challenge = this.captchaService.currentChallenge();
-      const answers = this.captchaService.userAnswers();
+    this.restoreAnswer();
+    this.form.valueChanges.pipe(takeUntilDestroyed()).subscribe(() => {
       this.errorMessage.set('');
-      this.restoreAnswerForChallenge(challenge, answers[challenge?.id ?? '']);
+      this.captchaService.saveDraft(this.currentAnswer());
     });
   }
 
-  protected isImageSelected(imageId: string): boolean {
-    return this.selectedImageIds().includes(imageId);
+  protected isImageSelected(id: string): boolean {
+    return this.form.controls['image-select'].value.includes(id);
   }
 
-  protected toggleImage(imageId: string): void {
-    this.errorMessage.set('');
-    this.selectedImageIds.update((ids) =>
-      ids.includes(imageId) ? ids.filter((id) => id !== imageId) : [...ids, imageId]
-    );
+  protected toggleImage(id: string): void {
+    const control = this.form.controls['image-select'];
+    const selected = control.value;
+    control.setValue(selected.includes(id) ? selected.filter(image => image !== id) : [...selected, id]);
   }
 
   protected onPrevious(): void {
-    this.errorMessage.set('');
     this.captchaService.previousStage();
+    this.showStage();
   }
 
-  protected onNext(): void {
-    const challenge = this.captchaService.currentChallenge();
-    if (!challenge) {
+  protected onSubmit(): void {
+    if (this.captchaService.isCompleted()) return;
+    if (this.form.invalid) {
+      this.captchaService.recordMistake();
+      this.errorMessage.set(this.form.getError('answer'));
       return;
     }
 
-    const answer = this.getCurrentAnswer(challenge);
-    const isValid = this.captchaService.submitCurrentAnswer(answer);
+    if (!this.captchaService.submitCurrentAnswer(this.currentAnswer())) return;
 
-    if (!isValid) {
-      this.errorMessage.set('Incorrect validation response. Please try again.');
-      return;
-    }
-
-    this.errorMessage.set('');
     if (this.captchaService.isCompleted()) {
-      this.router.navigate(['/result']);
+      void this.router.navigate(['/result'], { replaceUrl: true });
+    } else {
+      this.showStage();
     }
   }
 
-  private restoreAnswerForChallenge(challenge: Challenge | null, savedAnswer: unknown): void {
-    if (!challenge) {
-      this.selectedImageIds.set([]);
-      this.mathAnswer.set('');
-      this.textAnswer.set('');
-      return;
-    }
-
-    if (challenge.type === 'image-select') {
-      this.selectedImageIds.set(Array.isArray(savedAnswer) ? [...savedAnswer] : []);
-      this.mathAnswer.set('');
-      this.textAnswer.set('');
-    } else if (challenge.type === 'math') {
-      this.mathAnswer.set(savedAnswer !== undefined && savedAnswer !== null ? String(savedAnswer) : '');
-      this.selectedImageIds.set([]);
-      this.textAnswer.set('');
-    } else if (challenge.type === 'text-input') {
-      this.textAnswer.set(savedAnswer !== undefined && savedAnswer !== null ? String(savedAnswer) : '');
-      this.selectedImageIds.set([]);
-      this.mathAnswer.set('');
+  private currentAnswer(): Answer {
+    const controls = this.controls;
+    switch (this.captchaService.currentChallenge().type) {
+      case 'image-select': return controls['image-select'].value;
+      case 'math': return controls.math.value;
+      case 'text-input': return controls.text.value;
     }
   }
 
-  private getCurrentAnswer(challenge: Challenge): unknown {
-    switch (challenge.type) {
-      case 'image-select':
-        return this.selectedImageIds();
-      case 'math':
-        return this.mathAnswer();
-      case 'text-input':
-        return this.textAnswer();
-    }
+  private restoreAnswer(): void {
+    const saved = this.captchaService.currentAnswer();
+    this.form.reset({
+      'image-select': Array.isArray(saved) ? saved : [],
+      math: typeof saved === 'number' ? saved : null,
+      text: typeof saved === 'string' ? saved : '',
+    }, { emitEvent: false });
+  }
+
+  private showStage(): void {
+    this.errorMessage.set('');
+    this.restoreAnswer();
+    afterNextRender(() => this.stageHeading()?.nativeElement.focus(), { injector: this.injector });
   }
 }

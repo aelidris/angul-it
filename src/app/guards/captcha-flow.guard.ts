@@ -2,14 +2,8 @@ import { inject } from '@angular/core';
 import { CanActivateFn, Router } from '@angular/router';
 import { CaptchaStateService } from '../services/captcha-state.service';
 
-export const resultAccessGuard: CanActivateFn = () => {
-  const stateService = inject(CaptchaStateService);
-  const router = inject(Router);
+export const resultAccessGuard: CanActivateFn = () =>
+  inject(CaptchaStateService).isCompleted() || inject(Router).createUrlTree(['/captcha']);
 
-  if (stateService.canAccessResults()) {
-    return true;
-  }
-
-  router.navigate(['/captcha']);
-  return false;
-};
+export const captchaAccessGuard: CanActivateFn = () =>
+  !inject(CaptchaStateService).isCompleted() || inject(Router).createUrlTree(['/result']);

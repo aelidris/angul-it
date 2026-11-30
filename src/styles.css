@@ -1,5 +1,18 @@
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
 body {
   margin: 0;
   font-family: system-ui, -apple-system, sans-serif;
   background-color: #f8fafc;
+}
+
+:focus-visible {
+  outline: 3px solid #1e40af;
+  outline-offset: 3px;
+}
+
+button, input {
+  font-family: inherit;
 }
