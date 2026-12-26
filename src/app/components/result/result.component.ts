@@ -25,7 +25,10 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
         </ol>
       </div>
 
-      <button type="button" class="btn-restart" (click)="onRestart()">Restart Challenge</button>
+      @if (stateService.error(); as error) {
+        <p role="alert">{{ error }}</p>
+      }
+      <button type="button" class="btn-restart" [disabled]="stateService.busy()" (click)="onRestart()">Restart Challenge</button>
     </main>
   `,
   styles: [`
@@ -65,8 +68,10 @@ export class ResultComponent {
 
   constructor(protected readonly stateService: CaptchaStateService, private readonly router: Router) {}
 
-  onRestart(): void {
-    this.stateService.restart();
-    void this.router.navigate(['/captcha'], { replaceUrl: true });
+  async onRestart(): Promise<void> {
+    if (this.stateService.busy()) return;
+    const restarted = await this.stateService.restart();
+    if (!restarted && this.stateService.isCompleted()) return;
+    await this.router.navigate(['/captcha'], { replaceUrl: true });
   }
 }

@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { CaptchaStateService } from '../../services/captcha-state.service';
 
@@ -8,7 +8,10 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
     <main class="home-container">
       <h1>Angul-It</h1>
       <p>Complete three CAPTCHA stages by selecting images, solving an equation, and typing a verification code.</p>
-      <button type="button" class="btn-primary" (click)="startChallenge()">
+      @if (stateService.error(); as error) {
+        <p role="alert">{{ error }}</p>
+      }
+      <button type="button" class="btn-primary" (click)="startChallenge()" [disabled]="starting()">
         {{ stateService.canResume() && !stateService.isCompleted() ? 'Resume Verification' : 'Begin Verification' }}
       </button>
     </main>
@@ -41,12 +44,21 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
   `]
 })
 export class HomeComponent {
-  constructor(protected readonly stateService: CaptchaStateService, private readonly router: Router) {}
+  protected readonly starting = signal(false);
 
-  startChallenge(): void {
-    if (this.stateService.isCompleted()) {
-      this.stateService.restart();
+  constructor(protected readonly stateService: CaptchaStateService, private readonly router: Router) {
+    void stateService.refresh();
+  }
+
+  async startChallenge(): Promise<void> {
+    if (this.starting()) return;
+    this.starting.set(true);
+    try {
+      if (!await this.stateService.refresh()) return;
+      if (this.stateService.isCompleted() && !await this.stateService.restart()) return;
+      await this.router.navigate(['/captcha']);
+    } finally {
+      this.starting.set(false);
     }
-    void this.router.navigate(['/captcha']);
   }
 }

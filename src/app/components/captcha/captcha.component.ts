@@ -2,7 +2,7 @@ import { afterNextRender, Component, ElementRef, inject, Injector, signal, viewC
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormControl, FormGroup, ReactiveFormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
-import { Answer, answerError } from '../../models/captcha.model';
+import { Answer } from '../../models/captcha.model';
 import { CaptchaStateService } from '../../services/captcha-state.service';
 
 @Component({
@@ -32,7 +32,7 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
                     @for (img of challenge.images; track img.id) {
                       <button type="button" class="image-tile"
                         [class.selected]="isImageSelected(img.id)"
-                        [attr.aria-pressed]="isImageSelected(img.id)"
+                        [attr.aria-pressed]="isImageSelected(img.id)" [disabled]="captchaService.busy()"
                         (click)="toggleImage(img.id)">
                         <img [src]="'challenges/' + img.id + '.jpg'" [alt]="img.description" />
                         <span class="selection-dot" aria-hidden="true"></span>
@@ -44,7 +44,7 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
                   <div class="input-group">
                     <label class="math-question" for="math-answer">{{ challenge.question }}</label>
                     <input id="math-answer" type="number" inputmode="numeric" class="text-field"
-                      formControlName="math" aria-required="true"
+                      formControlName="math" aria-required="true" [readOnly]="captchaService.busy()"
                       [attr.aria-invalid]="errorMessage() ? 'true' : null"
                       [attr.aria-describedby]="errorMessage() ? 'answer-error' : null" />
                   </div>
@@ -54,7 +54,7 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
                     <div id="verification-code" class="code-box">{{ challenge.codeToType }}</div>
                     <label for="text-answer">Verification code</label>
                     <input id="text-answer" type="text" class="text-field" formControlName="text"
-                      aria-required="true" autocomplete="off" spellcheck="false" autocapitalize="none"
+                      aria-required="true" [readOnly]="captchaService.busy()" autocomplete="off" spellcheck="false" autocapitalize="none"
                       [attr.aria-invalid]="errorMessage() ? 'true' : null"
                       [attr.aria-describedby]="errorMessage() ? 'verification-code answer-error' : 'verification-code'" />
                   </div>
@@ -69,8 +69,8 @@ import { CaptchaStateService } from '../../services/captcha-state.service';
 
           <div class="actions">
             <button type="button" class="btn btn-secondary"
-              [disabled]="captchaService.currentIndex() === 0" (click)="onPrevious()">Previous</button>
-            <button type="submit" class="btn btn-primary">
+              [disabled]="captchaService.busy() || captchaService.currentIndex() === 0" (click)="onPrevious()">Previous</button>
+            <button type="submit" class="btn btn-primary" [disabled]="captchaService.busy()">
               {{ captchaService.currentIndex() === captchaService.totalChallenges() - 1 ? 'Finish' : 'Next' }}
             </button>
           </div>
@@ -293,10 +293,7 @@ export class CaptchaComponent {
     math: new FormControl<number | null>(null),
     text: new FormControl('', { nonNullable: true }),
   };
-  protected readonly form = new FormGroup(this.controls, () => {
-    const error = answerError(this.captchaService.currentChallenge(), this.currentAnswer());
-    return error ? { answer: error } : null;
-  });
+  protected readonly form = new FormGroup(this.controls);
 
   constructor() {
     this.restoreAnswer();
@@ -316,25 +313,25 @@ export class CaptchaComponent {
     control.setValue(selected.includes(id) ? selected.filter(image => image !== id) : [...selected, id]);
   }
 
-  protected onPrevious(): void {
-    this.captchaService.previousStage();
-    this.showStage();
+  protected async onPrevious(): Promise<void> {
+    if (this.captchaService.busy()) return;
+    await this.updateStage(this.captchaService.previousStage());
   }
 
-  protected onSubmit(): void {
-    if (this.captchaService.isCompleted()) return;
-    if (this.form.invalid) {
-      this.captchaService.recordMistake();
-      this.errorMessage.set(this.form.getError('answer'));
-      return;
-    }
+  protected async onSubmit(): Promise<void> {
+    if (this.captchaService.busy() || this.captchaService.isCompleted()) return;
+    await this.updateStage(this.captchaService.submitCurrentAnswer(this.currentAnswer()));
+  }
 
-    if (!this.captchaService.submitCurrentAnswer(this.currentAnswer())) return;
-
+  private async updateStage(action: Promise<boolean>): Promise<void> {
+    const success = await action;
     if (this.captchaService.isCompleted()) {
-      void this.router.navigate(['/result'], { replaceUrl: true });
-    } else {
+      await this.router.navigate(['/result'], { replaceUrl: true });
+    } else if (success) {
       this.showStage();
+    } else {
+      this.restoreAnswer();
+      this.errorMessage.set(this.captchaService.error());
     }
   }
 

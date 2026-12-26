@@ -1,6 +1,5 @@
-import { Challenge, ChallengeId, ChallengeImage } from './captcha.model';
+import type { Challenge, ChallengeId, ChallengeImage } from './captcha.model';
 
-// Keep existing IDs stable so sessions created by previous releases can still resume.
 const animals: readonly ChallengeImage[] = [
   { id: 'img1', category: 'cats', description: 'A black and white cat with its paws over a ledge' },
   { id: 'img2', category: 'dogs', description: 'A beagle with its tongue out' },
@@ -14,9 +13,9 @@ const animals: readonly ChallengeImage[] = [
 ];
 
 const codeCharacters = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-export const stageIds = ['c1', 'c2', 'c3'] as const;
+const stageIds = ['c1', 'c2', 'c3'] as const;
 
-export interface ChallengeSet {
+interface ChallengeSet {
   order: ChallengeId[];
   imageIds: string[];
   target: ChallengeImage['category'];
@@ -43,39 +42,6 @@ export function newChallengeSet(): ChallengeSet {
     operands: [Math.floor(Math.random() * 30) + 1, Math.floor(Math.random() * 30) + 1],
     code: Array.from({ length: 5 }, () => codeCharacters[Math.floor(Math.random() * codeCharacters.length)]).join(''),
   };
-}
-
-export function legacyChallengeSet(order: ChallengeId[]): ChallengeSet {
-  return {
-    order,
-    imageIds: animals.slice(0, 6).map(image => image.id),
-    target: 'cats',
-    operands: [14, 28],
-    code: 'X7k9P',
-  };
-}
-
-function isUniqueList(value: unknown, length: number, allowed: readonly string[]): value is string[] {
-  return Array.isArray(value) && value.length === length && new Set(value).size === length
-    && value.every(item => allowed.includes(item));
-}
-
-export function isStageOrder(value: unknown): value is ChallengeId[] {
-  return isUniqueList(value, stageIds.length, stageIds);
-}
-
-export function isChallengeSet(value: unknown): value is ChallengeSet {
-  if (typeof value !== 'object' || value === null) return false;
-  const set = value as Record<string, unknown>;
-  const imageIds = set['imageIds'];
-  if (!isStageOrder(set['order']) || !isUniqueList(imageIds, 6, animals.map(image => image.id))) return false;
-  const target = set['target'];
-  if (target !== 'cats' && target !== 'dogs') return false;
-  if (!animals.some(image => image.category === target && imageIds.includes(image.id))) return false;
-  const operands = set['operands'];
-  return Array.isArray(operands) && operands.length === 2
-    && operands.every(operand => Number.isInteger(operand) && operand >= 1 && operand <= 30)
-    && typeof set['code'] === 'string' && /^[A-Z0-9]{5}$/i.test(set['code']);
 }
 
 export function buildChallenges(set: ChallengeSet): Challenge[] {

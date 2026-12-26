@@ -1,173 +1,157 @@
 import { computed, Injectable, signal } from '@angular/core';
-import { Answer, answerError, Challenge, StageAnswers } from '../models/captcha.model';
-import {
-  buildChallenges, ChallengeSet, isChallengeSet, isStageOrder, legacyChallengeSet, newChallengeSet,
-} from '../models/challenge-catalog';
+import type { Answer, StageAnswers } from '../models/captcha.model';
+import type { CaptchaAction, CaptchaResponse, CaptchaSession } from '../models/captcha-session.model';
 
-const storageKey = 'angul_it_session_v2';
-const legacyStorageKey = 'angul_it_session_v1';
-
-interface Session {
-  set: ChallengeSet;
-  currentIndex: number;
-  answers: StageAnswers;
-  drafts: StageAnswers;
-  mistakes: number | null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function readStorage(key: string): Record<string, unknown> {
-  try {
-    return asRecord(JSON.parse(localStorage.getItem(key) ?? 'null'));
-  } catch {
-    return {};
-  }
-}
-
-function isDraft(challenge: Challenge, value: unknown): value is Answer {
-  switch (challenge.type) {
-    case 'image-select':
-      return Array.isArray(value) && new Set(value).size === value.length
-        && value.every(id => challenge.images.some(image => image.id === id));
-    case 'math':
-      return value === null || (typeof value === 'number' && Number.isFinite(value));
-    case 'text-input':
-      return typeof value === 'string';
-  }
-}
-
-function restoreSession(set: ChallengeSet, saved: Record<string, unknown>, legacy = false): Session {
-  const challenges = buildChallenges(set);
-  const savedAnswers = asRecord(saved[legacy ? 'userAnswers' : 'answers']);
-  const savedDrafts = asRecord(saved['drafts']);
-  const answers: StageAnswers = {};
-  const drafts: StageAnswers = {};
-  let verifiedCount = 0;
-  for (const challenge of challenges) {
-    let answer = savedAnswers[challenge.id];
-    if (legacy && challenge.type === 'math' && typeof answer === 'string' && /^\d+$/.test(answer.trim())) {
-      answer = Number(answer);
-    }
-    if (!isDraft(challenge, answer) || answerError(challenge, answer)) break;
-    answers[challenge.id] = answer;
-    verifiedCount++;
-  }
-
-  const furthest = Math.min(verifiedCount, challenges.length - 1);
-  const requested = saved['currentIndex'];
-  const currentIndex = verifiedCount === challenges.length || typeof requested !== 'number' || !Number.isInteger(requested)
-    ? furthest
-    : Math.min(Math.max(requested, 0), furthest);
-
-  for (const challenge of challenges.slice(0, furthest + 1)) {
-    const draft = savedDrafts[challenge.id];
-    if (isDraft(challenge, draft)) drafts[challenge.id] = draft;
-  }
-
-  const mistakes = saved['mistakes'];
-  return {
-    set, currentIndex, answers, drafts,
-    mistakes: legacy || mistakes === null
-      ? null
-      : typeof mistakes === 'number' && Number.isSafeInteger(mistakes) && mistakes >= 0 ? mistakes : 0,
-  };
-}
-
-function freshSession(): Session {
-  return { set: newChallengeSet(), currentIndex: 0, answers: {}, drafts: {}, mistakes: 0 };
-}
+const endpoint = '/api/captcha/session';
+const draftKey = 'angul_it_drafts';
+const unavailable = 'Verification is unavailable. Please try again.';
 
 @Injectable({ providedIn: 'root' })
 export class CaptchaStateService {
-  private readonly state = signal(this.loadSession());
-  private readonly set = computed(() => this.state().set);
+  private readonly state = signal<CaptchaSession | null>(null);
+  private drafts: StageAnswers = {};
+  private load: Promise<boolean> | undefined;
 
-  readonly allChallenges = computed(() => buildChallenges(this.set()));
-  readonly currentIndex = computed(() => this.state().currentIndex);
+  readonly allChallenges = computed(() => this.state()?.challenges ?? []);
+  readonly currentIndex = computed(() => this.state()?.currentIndex ?? 0);
   readonly currentChallenge = computed(() => this.allChallenges()[this.currentIndex()]);
   readonly totalChallenges = computed(() => this.allChallenges().length);
-  readonly verifiedCount = computed(() => Object.keys(this.state().answers).length);
-  readonly isCompleted = computed(() => this.verifiedCount() === this.totalChallenges());
-  readonly mistakes = computed(() => this.state().mistakes);
-  readonly canResume = computed(() => this.verifiedCount() > 0 || Object.keys(this.state().drafts).length > 0);
+  readonly verifiedCount = computed(() => this.state()?.verifiedCount ?? 0);
+  readonly isCompleted = computed(() => this.totalChallenges() > 0 && this.verifiedCount() === this.totalChallenges());
+  readonly mistakes = computed(() => this.state()?.mistakes ?? 0);
+  readonly canResume = signal(false);
+  readonly busy = signal(false);
+  readonly error = signal('');
 
   constructor() {
-    this.save(this.state());
+    try {
+      localStorage.removeItem('angul_it_session_v1');
+      localStorage.removeItem('angul_it_session_v2');
+    } catch {
+      // Browser storage is optional for drafts.
+    }
+  }
+
+  refresh(): Promise<boolean> {
+    // Share a session read between the home page and a route guard.
+    this.load ??= this.loadSession().finally(() => { this.load = undefined; });
+    return this.load;
   }
 
   currentAnswer(): Answer | undefined {
     const id = this.currentChallenge().id;
-    const { drafts, answers } = this.state();
-    return Object.hasOwn(drafts, id) ? drafts[id] : answers[id];
+    return Object.hasOwn(this.drafts, id) ? this.drafts[id] : this.state()?.currentAnswer;
   }
 
   saveDraft(answer: Answer): void {
-    if (this.isCompleted()) return;
-    const state = this.state();
-    this.save({ ...state, drafts: { ...state.drafts, [this.currentChallenge().id]: answer } });
+    const session = this.state();
+    if (!session || this.isCompleted()) return;
+    this.drafts[this.currentChallenge().id] = answer;
+    this.persistDrafts(session.runId);
+    this.updateCanResume();
   }
 
-  recordMistake(): void {
-    const state = this.state();
-    if (!this.isCompleted() && state.mistakes !== null) {
-      this.save({ ...state, mistakes: state.mistakes + 1 });
-    }
+  submitCurrentAnswer(answer: Answer): Promise<boolean> {
+    return this.apply({ action: 'answer', answer });
   }
 
-  submitCurrentAnswer(answer: Answer): boolean {
-    if (this.isCompleted()) return false;
-    const state = this.state();
-    const challenge = this.currentChallenge();
-    if (answerError(challenge, answer)) {
-      this.recordMistake();
+  previousStage(): Promise<boolean> {
+    return this.apply({ action: 'previous' });
+  }
+
+  restart(): Promise<boolean> {
+    return this.apply({ action: 'restart' });
+  }
+
+  private async loadSession(): Promise<boolean> {
+    try {
+      const response = await fetch(endpoint, { cache: 'no-store' });
+      if (!response.ok) throw new Error(unavailable);
+      const { session } = await response.json() as CaptchaResponse;
+      this.updateSession(session);
+      this.error.set('');
+      return true;
+    } catch {
+      this.error.set(unavailable);
       return false;
     }
-
-    const drafts = { ...state.drafts };
-    delete drafts[challenge.id];
-    this.save({
-      ...state,
-      answers: { ...state.answers, [challenge.id]: answer },
-      currentIndex: Math.min(state.currentIndex + 1, this.totalChallenges() - 1),
-      drafts,
-    });
-    return true;
   }
 
-  previousStage(): void {
-    const state = this.state();
-    if (!this.isCompleted() && state.currentIndex > 0) {
-      this.save({ ...state, currentIndex: state.currentIndex - 1 });
-    }
-  }
+  private async apply(action: CaptchaAction): Promise<boolean> {
+    const session = this.state();
+    if (!session || this.busy()) return false;
+    this.busy.set(true);
+    this.error.set('');
 
-  restart(): void {
-    this.save(freshSession());
-  }
-
-  private loadSession(): Session {
-    const saved = readStorage(storageKey);
-    const set = saved['set'];
-    if (isChallengeSet(set)) return restoreSession(set, saved);
-
-    const legacy = readStorage(legacyStorageKey);
-    const order: unknown = Array.isArray(legacy['challenges'])
-      ? legacy['challenges'].map(challenge => asRecord(challenge)['id'])
-      : undefined;
-    return isStageOrder(order) ? restoreSession(legacyChallengeSet(order), legacy, true) : freshSession();
-  }
-
-  private save(state: Session): void {
-    this.state.set(state);
     try {
-      localStorage.setItem(storageKey, JSON.stringify(state));
+      const { runId, revision } = session;
+      const id = session.challenges[session.currentIndex].id;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...action, runId, revision }),
+      });
+      if (response.status === 401) {
+        if (await this.refresh()) this.error.set('The verification session changed. Review the current stage and try again.');
+        return false;
+      }
+      if (!response.ok && response.status !== 409 && response.status !== 422) throw new Error(unavailable);
+
+      const result = await response.json() as CaptchaResponse;
+      if (response.ok && action.action === 'answer') {
+        delete this.drafts[id];
+        this.persistDrafts(runId);
+      }
+      this.updateSession(result.session);
+      this.error.set(result.error ?? '');
+      return response.ok;
     } catch {
-      // The active session still works in memory if browser storage is unavailable.
+      this.error.set(unavailable);
+      return false;
+    } finally {
+      this.busy.set(false);
     }
+  }
+
+  private updateSession(session: CaptchaSession): void {
+    if (session.runId !== this.state()?.runId) this.drafts = this.readDrafts(session);
+    this.state.set(session);
+    this.updateCanResume();
+  }
+
+  private readDrafts(session: CaptchaSession): StageAnswers {
+    try {
+      const saved = JSON.parse(localStorage.getItem(draftKey) ?? 'null');
+      if (saved?.runId !== session.runId) return {};
+
+      const drafts: StageAnswers = {};
+      for (const challenge of session.challenges) {
+        const draft: unknown = saved.drafts?.[challenge.id];
+        if (challenge.type === 'image-select' && Array.isArray(draft)
+          && draft.every(id => challenge.images.some(image => image.id === id))) {
+          drafts[challenge.id] = [...new Set(draft)];
+        } else if (challenge.type === 'math'
+          && (draft === null || (typeof draft === 'number' && Number.isFinite(draft)))) {
+          drafts[challenge.id] = draft;
+        } else if (challenge.type === 'text-input' && typeof draft === 'string') {
+          drafts[challenge.id] = draft;
+        }
+      }
+      return drafts;
+    } catch {
+      return {};
+    }
+  }
+
+  private persistDrafts(runId: string): void {
+    try {
+      localStorage.setItem(draftKey, JSON.stringify({ runId, drafts: this.drafts }));
+    } catch {
+      // Drafts can still be edited during this page visit.
+    }
+  }
+
+  private updateCanResume(): void {
+    this.canResume.set(this.verifiedCount() > 0 || Object.keys(this.drafts).length > 0);
   }
 }

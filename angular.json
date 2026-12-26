@@ -42,6 +42,9 @@
         },
         "serve": {
           "builder": "@angular/build:dev-server",
+          "options": {
+            "proxyConfig": "server/proxy.json"
+          },
           "configurations": {
             "development": {
               "buildTarget": "angul-it:build:development"

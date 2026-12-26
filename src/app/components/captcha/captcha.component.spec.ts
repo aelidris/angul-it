@@ -2,7 +2,8 @@ import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
 import { routes } from '../../app.routes';
-import { legacyChallengeSet } from '../../models/challenge-catalog';
+import { answerError, Challenge, StageAnswers } from '../../models/captcha.model';
+import type { CaptchaSession } from '../../models/captcha-session.model';
 
 const storageKey = 'angul_it_session_v2';
 
@@ -11,16 +12,53 @@ describe('CAPTCHA flow', () => {
 
   beforeEach(async () => {
     localStorage.clear();
-    localStorage.setItem(storageKey, JSON.stringify({
-      set: legacyChallengeSet(['c1', 'c2', 'c3']),
-      currentIndex: 0,
-      mistakes: 0,
+    const challenges: Challenge[] = [
+      {
+        id: 'c1', type: 'image-select', instruction: 'Select all images containing cats', targetCategory: 'cats',
+        images: Array.from({ length: 6 }, (_, index) => ({
+          id: `img${index + 1}`, category: index === 1 ? 'dogs' : 'cats', description: `Animal ${index + 1}`,
+        })),
+      },
+      { id: 'c2', type: 'math', instruction: 'Solve the equation', question: '14 + 28 = ?', correctAnswer: 42 },
+      { id: 'c3', type: 'text-input', instruction: 'Type the verification code', codeToType: 'X7k9P' },
+    ];
+    const freshSession = (): CaptchaSession => ({
+      runId: crypto.randomUUID(), revision: 0, currentIndex: 0, verifiedCount: 0, mistakes: 0,
+      challenges,
+    });
+    let session = freshSession();
+    let answers: StageAnswers = {};
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, options: RequestInit) => {
+      if (options.method !== 'POST') return Response.json({ session });
+      const { action, answer } = JSON.parse(options.body as string);
+      if (action === 'restart') {
+        session = freshSession();
+        answers = {};
+      } else if (action === 'previous') {
+        session.currentIndex--;
+      } else {
+        const challenge = challenges[session.currentIndex];
+        const error = answerError(challenge, answer);
+        if (error) {
+          session.mistakes++;
+          return Response.json({ session, error }, { status: 422 });
+        }
+        answers[challenge.id] = answer;
+        session.verifiedCount = Object.keys(answers).length;
+        session.currentIndex = Math.min(session.currentIndex + 1, challenges.length - 1);
+      }
+      session.currentAnswer = answers[challenges[session.currentIndex].id];
+      return Response.json({ session });
     }));
     TestBed.configureTestingModule({ providers: [provideRouter(routes)] });
     harness = await RouterTestingHarness.create();
   });
 
-  afterEach(() => localStorage.clear());
+  afterEach(() => {
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  });
 
   const page = () => harness.routeNativeElement!;
   const path = () => TestBed.inject(Router).url;
@@ -45,6 +83,23 @@ describe('CAPTCHA flow', () => {
     await click('Begin Verification');
     expect(path()).toBe('/captcha');
     expect(page().textContent).toContain('Stage 1 of 3');
+  });
+
+  it('redirects direct result access when a completed run is pasted into local storage', async () => {
+    localStorage.setItem(storageKey, JSON.stringify({
+      set: {
+        order: ['c2', 'c3', 'c1'], imageIds: ['img6', 'img9', 'img2', 'img3', 'img4', 'img7'],
+        target: 'cats', operands: [19, 13], code: 'Q6EP8',
+      },
+      currentIndex: 2, answers: { c2: 32, c3: 'q6ep8', c1: ['img6', 'img3', 'img4'] },
+      drafts: {}, mistakes: 0,
+    }));
+
+    await harness.navigateByUrl('/result');
+
+    expect(path()).toBe('/captcha');
+    expect(page().textContent).toContain('Stage 1 of 3');
+    expect(localStorage.getItem(storageKey)).toBeNull();
   });
 
   it('guards results, validates all stages, restores prior answers, and restarts', async () => {
